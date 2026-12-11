@@ -52,7 +52,7 @@ here=$(dirname "$0")
 # --export-key writes it). Its public part comes from beside the script:
 # this repository's packaging/pacman/, or the public one's top folder;
 # else from the repository's own copy.
-stoic_key=55559944AD20D5ADE9CDB7E1A5DD7139A37A459C
+stoic_key=C56EDCF53C258036D4547AF044C4AF6294B2A12C
 key_file=$here/pacman/stoic.asc
 [[ -f $key_file ]] || key_file=$here/stoic.asc
 key_name=$key_file

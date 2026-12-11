@@ -19,7 +19,7 @@ the key and sign it locally:
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/stoicshrub/stoic-releases/main/stoic.asc
 sudo pacman-key --add stoic.asc
-sudo pacman-key --lsign-key 55559944AD20D5ADE9CDB7E1A5DD7139A37A459C
+sudo pacman-key --lsign-key C56EDCF53C258036D4547AF044C4AF6294B2A12C
 ```
 
 Then add the repository at the end of `/etc/pacman.conf`:
@@ -56,7 +56,7 @@ pacman. Stoic isn't updated after that until you run the script again.
 
 ### When the key changes
 
-Stoic's signing key expires on 2028-10-29. It is renewed before then,
+Stoic's signing key expires on 2028-12-10. It is renewed before then,
 and it may one day be replaced; the release notes say when. Until you
 take the new key, pacman refuses Stoic's updates (for a renewed key,
 once the old date has passed). Run `git pull` in your clone, then:
