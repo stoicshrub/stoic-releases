@@ -454,6 +454,9 @@ add_repository() {
         as_root pacman-key --add "$key_file"
         as_root pacman-key --lsign-key "$stoic_key"
         drop_old_keys
+        # pacman checks the list it saved before it fetches a new one, and
+        # asks to import the old key that signed it.
+        as_root rm -f -- "$(pacman-conf --config "$conf" DBPath)"/sync/stoic.db{,.sig}
         section="[stoic]
 SigLevel = Required
 Server = $server"
