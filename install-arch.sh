@@ -6,14 +6,17 @@
 #
 # --repo adds the repository to /etc/pacman.conf as a [stoic] section
 # (the file as it was before the first change kept as
-# /etc/pacman.conf.before-stoic),
+# /etc/pacman.conf.before-stoic, before later ones with the time added),
 # imports its key (stoic.asc beside this script, else the repository's
 # copy, either taken only if it is the one key named below, stoic_key)
-# into pacman's keyring and signs it locally, then runs `pacman -Syu
+# into pacman's keyring and signs it locally, removes Stoic's earlier keys
+# from there (old_keys), then runs `pacman -Syu
 # stoic`. Every `pacman -Syu` then updates Stoic too. Running it again
-# puts the section back as it should be. Without --repo it downloads a
-# release's package, checks it against the release's SHA256SUMS and
-# installs it with pacman -U; it isn't updated after that.
+# puts the section's SigLevel and this Server back as they should be and
+# leaves its other lines alone. Without --repo it downloads a
+# release's package, checks it against the release's SHA256SUMS, which
+# the same key must have signed (SHA256SUMS.sig), and installs it with
+# pacman -U; it isn't updated after that.
 #
 # The options for defaults then make Stoic a default through
 # set-default.sh, next to this script. Run it as yourself, not as root.
@@ -22,7 +25,7 @@
 #
 #   install-arch.sh --repo           from the repository
 #   install-arch.sh                  the latest release, once
-#   install-arch.sh 1.4.0            that release (tag v1.4.0)
+#   install-arch.sh 1.6.0            that release (tag v1.6.0)
 #   install-arch.sh --download-only  fetch and check the package, don't
 #                                    install it
 #   install-arch.sh --default        install, then make Stoic the default
@@ -34,6 +37,10 @@
 #       add the repository while it is unsigned, which pacman otherwise
 #       refuses: pacman then installs whatever that GitHub address serves,
 #       unchecked, as root
+#   install-arch.sh --unsigned 1.5.0
+#       install a release that has no signature, as those up to 1.5.0:
+#       its checksums, from the same place as the package, show damage,
+#       not who made it. A wrong signature is refused even so
 set -euo pipefail
 
 repo=${STOIC_RELEASES_REPO:-stoicshrub/stoic-releases}
@@ -48,11 +55,17 @@ proto='=https'
 [[ -n ${STOIC_RELEASES:-} ]] && proto='=https,http'
 server=$releases/download/pacman
 here=$(dirname "$0")
-# Stoic's signing key, the only one --repo takes (pacman-repo.sh
+# Stoic's signing key, the only one this script takes (pacman-repo.sh
 # --export-key writes it). Its public part comes from beside the script:
 # this repository's packaging/pacman/, or the public one's top folder;
 # else from the repository's own copy.
-stoic_key=C56EDCF53C258036D4547AF044C4AF6294B2A12C
+stoic_key=17665953E997DE51A1BCB69907430BB0268B4AE5
+# The keys it had before, which --repo takes out of pacman's keyring:
+# pacman trusts a key it holds for every repository.
+old_keys=(
+    55559944AD20D5ADE9CDB7E1A5DD7139A37A459C # until 1.5.0
+    C56EDCF53C258036D4547AF044C4AF6294B2A12C # 1.5.0 only
+)
 key_file=$here/pacman/stoic.asc
 [[ -f $key_file ]] || key_file=$here/stoic.asc
 key_name=$key_file
@@ -81,7 +94,7 @@ for arg in "$@"; do
         asked=${asked:-$arg}
         ;;
     -h | --help)
-        sed -n '2,36s/^# \{0,1\}//p' "$0"
+        sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"
         exit 0
         ;;
     -*)
@@ -101,9 +114,6 @@ if $use_repo; then
         echo "The repository has only the latest release: for $version, leave out --repo." >&2
         exit 2
     fi
-elif $unsigned; then
-    echo "--unsigned is for --repo." >&2
-    exit 2
 fi
 if [[ -n $version && ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
     echo "$version isn't a version, like 1.1.0." >&2
@@ -134,11 +144,9 @@ need() {
 }
 need curl
 need sha256sum
+need gpg
 $download_only || need pacman
-if $use_repo; then
-    need pacman-key
-    need gpg
-fi
+if $use_repo; then need pacman-key; fi
 
 as_root() {
     if [[ $EUID -eq 0 ]]; then
@@ -175,9 +183,196 @@ fetch() {
     esac
 }
 
-installed=$(pacman -Q stoic 2>/dev/null || true)
+# take_key REFUSAL: makes $work/gnupg a keyring of Stoic's key alone, from
+# $key_file or else the repository's copy, touching no other keyring. Ends
+# the script, saying REFUSAL, unless that is the one key stoic_key names.
+take_key() {
+    local shown fingerprints
+    if [[ -z $stoic_key ]]; then
+        echo "This copy of install-arch.sh knows no key to check signatures with (its" >&2
+        echo "stoic_key line): update it (git pull) and run it again." >&2
+        exit 1
+    fi
+    if [[ ! -f $key_file ]]; then
+        # The repository's copy is taken only if it is the key above.
+        key_file=$work/stoic.asc
+        key_name="The repository's stoic.asc"
+        if ! fetch "$server/stoic.asc" "$key_file"; then
+            echo "Stoic's key is missing at $server/stoic.asc: $1." >&2
+            exit 1
+        fi
+    fi
+    mkdir -m 700 "$work/gnupg"
+    shown=$(gpg --homedir "$work/gnupg" --batch --with-colons --show-keys -- "$key_file" 2>/dev/null) || true
+    mapfile -t fingerprints < <(awk -F: '$1 == "pub" { primary = 1; next }
+        primary && $1 == "fpr" { print $10; primary = 0 }' <<<"$shown")
+    if ((${#fingerprints[@]} != 1)) || [[ ${fingerprints[0]} != "$stoic_key" ]]; then
+        echo "$key_name isn't Stoic's key ($stoic_key alone): $1." >&2
+        echo "If Stoic's key was renewed or replaced, update this copy (git pull) and run it again." >&2
+        exit 1
+    fi
+    echo "== Stoic's key: $stoic_key"
+    gpg --homedir "$work/gnupg" --batch --quiet --import -- "$key_file" 2>/dev/null
+}
 
-if $use_repo; then
+# signed_by_stoic SIG FILE: whether SIG is a good signature of FILE by
+# Stoic's key, neither expired nor revoked. After take_key.
+signed_by_stoic() {
+    local status
+    status=$(gpg --homedir "$work/gnupg" --batch --status-fd 1 --verify -- "$1" "$2" 2>/dev/null) || return 1
+    grep -q '^\[GNUPG:\] GOODSIG ' <<<"$status" &&
+        grep -q "^\[GNUPG:\] VALIDSIG .* $stoic_key\$" <<<"$status"
+}
+
+# download_release TAG VERSION: downloads the release's Arch package to
+# $work/$package (which it sets), once its SHA256SUMS is known to be
+# Stoic's and to name that version. Ends the script otherwise.
+download_release() {
+    local tag=$1 version=$2 pkgver=${2//-/_} listed
+    if ! fetch "$releases/download/$tag/SHA256SUMS" "$work/SHA256SUMS"; then
+        echo "There's no release $tag (or it has no SHA256SUMS)." >&2
+        exit 1
+    fi
+    if fetch "$releases/download/$tag/SHA256SUMS.sig" "$work/SHA256SUMS.sig"; then
+        take_key "not installing Stoic"
+        if ! signed_by_stoic "$work/SHA256SUMS.sig" "$work/SHA256SUMS"; then
+            echo "Release $tag's SHA256SUMS isn't signed by Stoic's key: not installing it." >&2
+            echo "If Stoic's key was renewed or replaced, update this copy (git pull) and run it again." >&2
+            exit 1
+        fi
+        echo "== signature OK"
+    elif $unsigned; then
+        echo "== release $tag isn't signed: only checking its package for damage"
+    else
+        echo "Release $tag has no signature (SHA256SUMS.sig): not installing it. Releases up" >&2
+        echo "to 1.5.0 have none. --repo installs the latest one from Stoic's signed repository;" >&2
+        echo "--unsigned installs this one anyway, checked for damage but not for who made it." >&2
+        exit 1
+    fi
+    # The name holds the version (a hyphen in it an underscore, as
+    # release.sh names it), so an older release, signed too, can't be
+    # served as this one.
+    listed=$(sed -n 's/^[0-9a-f]\{64\} [ *]\(stoic-[0-9][0-9A-Za-z._+-]*-'"$arch"'\.pkg\.tar\.[a-z]\{1,4\}\)$/\1/p' \
+        "$work/SHA256SUMS")
+    package=$(sed -n "/^stoic-${pkgver//./\\.}-[0-9.]*-$arch\.pkg/{p;q}" <<<"$listed")
+    if [[ -z $listed ]]; then
+        echo "Release $tag has no Arch package for $arch." >&2
+        exit 1
+    fi
+    if [[ -z $package ]]; then
+        echo "Release $tag's SHA256SUMS is another version's ($listed): not installing it." >&2
+        exit 1
+    fi
+
+    echo "== Stoic $version: $package"
+    if ! fetch "$releases/download/$tag/$package" "$work/$package"; then
+        echo "Release $tag lists $package but doesn't have it." >&2
+        exit 1
+    fi
+    (cd "$work" && grep " [*]\{0,1\}${package//./\\.}\$" SHA256SUMS | sha256sum -c --quiet -) || {
+        echo "$package doesn't match the release's SHA256SUMS; not installing it." >&2
+        exit 1
+    }
+    echo "== checksum OK"
+}
+
+# drop_old_keys: takes the keys Stoic no longer signs with out of pacman's
+# keyring. One that can't be removed is said and left.
+drop_old_keys() {
+    local old
+    for old in "${old_keys[@]}"; do
+        as_root pacman-key --list-keys "$old" >/dev/null 2>&1 || continue
+        if as_root pacman-key --delete "$old"; then
+            echo "== removed Stoic's old key from pacman's keyring: $old"
+        else
+            echo "Couldn't remove Stoic's old key, which pacman still trusts. Try again with:" >&2
+            echo "  sudo pacman-key --delete $old" >&2
+        fi
+    done
+}
+
+# stoic_conf FILE SECTION: FILE with SECTION's lines in its [stoic] section,
+# straight under the header, or as a new section at the end. Only what
+# this script sets makes way for them: SigLevel, Server lines for this
+# address, and the comment --unsigned writes. Every other line stays as
+# it is, line ends included. Says which other SigLevel it replaced.
+stoic_conf() {
+    LC_ALL=C SECTION=$2 awk '
+        function trimmed(text) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", text)
+            return text
+        }
+        function key(text) { return trimmed(substr(text, 1, index(text, "=") - 1)) }
+        function value(text) { return trimmed(substr(text, index(text, "=") + 1)) }
+        function put(from, i) {
+            for (i = from; i <= count; i++) print section[i] eol
+        }
+        BEGIN {
+            count = split(ENVIRON["SECTION"], section, "\n")
+            for (i = 1; i <= count; i++) {
+                if (key(section[i]) == "SigLevel") level = value(section[i])
+                if (key(section[i]) == "Server") server = value(section[i])
+            }
+            ours["# Unsigned (install-arch.sh --unsigned): pacman installs whatever this"]
+            ours["# address serves, unchecked."]
+        }
+        NR == 1 { eol = /\r$/ ? "\r" : "" }
+        /^[[:space:]]*\[.*\][[:space:]]*$/ {
+            inside = trimmed($0) == "[stoic]"
+            print
+            if (inside) put(2)
+            done = done || inside
+            blank = 0
+            next
+        }
+        inside && trimmed($0) in ours { ours_at = NR; next }
+        inside && key($0) == "Server" && value($0) == server { next }
+        inside && key($0) == "SigLevel" {
+            # Not said of the one --unsigned wrote, under its comment.
+            if (value($0) != level && !(value($0) == "Never" && ours_at == NR - 1))
+                print "== your SigLevel = " value($0) " in [stoic] is replaced by SigLevel = " level > "/dev/stderr"
+            next
+        }
+        { print; blank = /^[[:space:]]*$/ }
+        END {
+            if (!done) {
+                if (NR && !blank) print eol
+                put(1)
+            }
+        }
+    ' "$1"
+}
+
+# replace_conf NEW: puts NEW's contents in $conf, or in the file $conf
+# links to, keeping a copy of what was there. Ends the script if it can't.
+replace_conf() {
+    local target new backup=$conf.before-stoic
+    # The first copy is the file as it was before Stoic; later ones have
+    # the time added, so none is lost.
+    [[ -e $backup ]] && backup=$backup.$(date +%Y%m%d-%H%M%S)
+    while [[ -e $backup ]]; do backup=$backup.1; done
+    target=$(readlink -f -- "$conf")
+    # Written beside it with its owner and mode, on disk, then moved
+    # over it, so the file is always whole.
+    new=$target.stoic-new
+    if ! { as_root cp -p -- "$target" "$backup" &&
+        as_root rm -f -- "$new" &&
+        as_root cp -- "$1" "$new" &&
+        as_root chown --reference="$target" -- "$new" &&
+        as_root chmod --reference="$target" -- "$new" &&
+        as_root sync -- "$new" &&
+        as_root mv -f -- "$new" "$target"; }; then
+        as_root rm -f -- "$new"
+        echo "Couldn't write $conf; it is as it was." >&2
+        exit 1
+    fi
+    echo "== $conf now has the [stoic] section (as it was before this: $backup)"
+}
+
+# check_database: ends the script unless the repository is there and its
+# database is signed by Stoic's key, or by nobody where that is allowed;
+# sets signed.
+check_database() {
     if ! fetch "$server/stoic.db" "$work/stoic.db"; then
         echo "There's no repository at $server yet." >&2
         exit 1
@@ -195,45 +390,22 @@ if $use_repo; then
         echo "address serves, unchecked, as root." >&2
         exit 1
     fi
-    if $signed && [[ -z $stoic_key ]]; then
-        echo "The repository is signed, but this copy of install-arch.sh knows no key" >&2
-        echo "to check it with (its stoic_key line): update it (git pull) and run it again." >&2
-        exit 1
-    fi
 
     if $signed; then
         $unsigned && echo "== the repository is signed: --unsigned isn't needed"
-        if [[ ! -f $key_file ]]; then
-            # The repository's copy is taken only if it is the key above.
-            key_file=$work/stoic.asc
-            key_name="The repository's stoic.asc"
-            if ! fetch "$server/stoic.asc" "$key_file"; then
-                echo "The repository is signed, but its key is missing at $server/stoic.asc." >&2
-                exit 1
-            fi
-        fi
-        # The key's fingerprint, read without touching any keyring.
-        mkdir -m 700 "$work/gnupg"
-        shown=$(gpg --homedir "$work/gnupg" --batch --with-colons --show-keys -- "$key_file" 2>/dev/null) || true
-        mapfile -t fingerprints < <(awk -F: '$1 == "pub" { primary = 1; next }
-            primary && $1 == "fpr" { print $10; primary = 0 }' <<<"$shown")
-        if ((${#fingerprints[@]} != 1)) || [[ ${fingerprints[0]} != "$stoic_key" ]]; then
-            echo "$key_name isn't Stoic's key ($stoic_key alone): not adding the repository." >&2
-            echo "If Stoic's key was renewed or replaced, update this copy (git pull) and run it again." >&2
-            exit 1
-        fi
-        echo "== Stoic's key: $stoic_key"
+        take_key "not adding the repository"
         # Checked here too, so a database the key didn't sign is caught
         # before anything changes.
-        gpg --homedir "$work/gnupg" --batch --quiet --import -- "$key_file" 2>/dev/null
-        status=$(gpg --homedir "$work/gnupg" --batch --status-fd 1 \
-            --verify -- "$work/stoic.db.sig" "$work/stoic.db" 2>/dev/null) || true
-        if ! grep -q "^\[GNUPG:\] VALIDSIG .* $stoic_key\$" <<<"$status"; then
+        if ! signed_by_stoic "$work/stoic.db.sig" "$work/stoic.db"; then
             echo "The repository's database at $server isn't signed by Stoic's key: not adding it." >&2
             exit 1
         fi
     fi
+}
 
+# check_conf: ends the script where $conf can't take a [stoic] section.
+check_conf() {
+    local repos listed headers
     if [[ ! -r $conf ]]; then
         echo "$conf can't be read as you, which pacman's own tools expect; not changing it." >&2
         exit 1
@@ -257,10 +429,31 @@ if $use_repo; then
         echo "Remove it there and run this again, or change it there yourself." >&2
         exit 1
     fi
+    if ((headers > 1)); then
+        echo "$conf has $headers [stoic] sections, which pacman refuses: leave one and run this again." >&2
+        exit 1
+    fi
+    if LC_ALL=C awk '
+        /^[[:space:]]*\[.*\][[:space:]]*$/ { inside = /^[[:space:]]*\[stoic\][[:space:]]*$/ }
+        inside && /^[[:space:]]*Include[[:space:]]*=/ { found = 1 }
+        END { exit !found }
+    ' "$conf"; then
+        echo "The [stoic] section in $conf has an Include line. A SigLevel in that file would" >&2
+        echo "count after Stoic's and could turn the signature check off: move the file's lines" >&2
+        echo "into the section, or remove the Include line, and run this again." >&2
+        exit 1
+    fi
+}
 
+# add_repository: --repo. Nothing changes before both checks.
+add_repository() {
+    local section
+    check_database
+    check_conf
     if $signed; then
         as_root pacman-key --add "$key_file"
         as_root pacman-key --lsign-key "$stoic_key"
+        drop_old_keys
         section="[stoic]
 SigLevel = Required
 Server = $server"
@@ -273,50 +466,12 @@ SigLevel = Never
 Server = $server"
     fi
 
-    # The [stoic] section put in place of the old one, or added at the end.
-    SECTION=$section awk '
-        /^[[:space:]]*\[[^]]*\][[:space:]]*$/ {
-            name = $0
-            gsub(/[][[:space:]]/, "", name)
-            if (name == "stoic") {
-                if (!done) print ENVIRON["SECTION"]
-                done = skip = 1
-                next
-            }
-            if (skip) print ""
-            skip = 0
-        }
-        skip { next }
-        { print; blank = ($0 ~ /^[[:space:]]*$/) }
-        END {
-            if (!done) {
-                if (NR && !blank) print ""
-                print ENVIRON["SECTION"]
-            }
-        }
-    ' "$conf" >"$work/pacman.conf"
+    stoic_conf "$conf" "$section" >"$work/pacman.conf"
     # cmp (diffutils) isn't in Arch's base.
     if [[ $(sha256sum <"$work/pacman.conf") == "$(sha256sum <"$conf")" ]]; then
         echo "== $conf already has the [stoic] section"
     else
-        # The file as it was before Stoic: later changes are only to the
-        # [stoic] section.
-        if [[ ! -e $conf.before-stoic ]]; then
-            as_root cp -p -- "$conf" "$conf.before-stoic"
-        fi
-        # Written beside it with its owner and mode, on disk, then moved
-        # over it, so the file is always whole.
-        new=$conf.stoic-new
-        if ! { as_root cp -- "$work/pacman.conf" "$new" &&
-            as_root chown --reference="$conf" -- "$new" &&
-            as_root chmod --reference="$conf" -- "$new" &&
-            as_root sync -- "$new" &&
-            as_root mv -f -- "$new" "$conf"; }; then
-            as_root rm -f -- "$new"
-            echo "Couldn't write $conf; it is as it was." >&2
-            exit 1
-        fi
-        echo "== $conf now has the [stoic] section (as it was before Stoic: $conf.before-stoic)"
+        replace_conf "$work/pacman.conf"
     fi
 
     [[ -n $installed ]] && echo "== installed now: $installed"
@@ -324,6 +479,12 @@ Server = $server"
     as_root pacman -Syu --needed stoic
     pacman -Q stoic
     echo "== pacman -Syu updates Stoic from now on"
+}
+
+installed=$(pacman -Q stoic 2>/dev/null || true)
+
+if $use_repo; then
+    add_repository
 else
     if [[ -n $version ]]; then
         tag=v$version
@@ -340,27 +501,7 @@ else
         fi
         version=${tag#v}
     fi
-    if ! fetch "$releases/download/$tag/SHA256SUMS" "$work/SHA256SUMS"; then
-        echo "There's no release $tag (or it has no SHA256SUMS)." >&2
-        exit 1
-    fi
-    package=$(sed -n 's/^[0-9a-f]\{64\} [ *]\(stoic-[0-9][0-9A-Za-z._+-]*-'"$arch"'\.pkg\.tar\.[a-z]\{1,4\}\)$/\1/p' \
-        "$work/SHA256SUMS" | head -n 1)
-    if [[ -z $package ]]; then
-        echo "Release $tag has no Arch package for $arch." >&2
-        exit 1
-    fi
-
-    echo "== Stoic $version: $package"
-    if ! fetch "$releases/download/$tag/$package" "$work/$package"; then
-        echo "Release $tag lists $package but doesn't have it." >&2
-        exit 1
-    fi
-    (cd "$work" && grep -E " [*]?${package//./\\.}\$" SHA256SUMS | sha256sum -c --quiet -) || {
-        echo "$package doesn't match the release's SHA256SUMS; not installing it." >&2
-        exit 1
-    }
-    echo "== checksum OK"
+    download_release "$tag" "$version"
 
     if $download_only; then
         cp -- "$work/$package" .
@@ -374,4 +515,5 @@ else
 fi
 
 ((${#defaults[@]})) || exit 0
-exec "$set_default" "${defaults[@]}"
+# Not exec: that would leave $work behind. Its status is this script's.
+"$set_default" "${defaults[@]}"

@@ -10,8 +10,10 @@
 #   packaging/set-default.sh --picker        Open and Save dialogs
 #
 # The file manager: xdg-mime's default for folders, and a user D-Bus
-# service so Show in Folder starts Stoic when it isn't running. The
-# picker: `stoic --open-save-dialogs=on`, then an offer to restart
+# service so Show in Folder starts Stoic when it isn't running. Where
+# mimeapps.list is a link it is left alone: the script says what to put in
+# it by hand, does the rest and ends with exit status 1. The picker:
+# `stoic --open-save-dialogs=on`, then an offer to restart
 # xdg-desktop-portal, which reads its configuration only when it starts.
 set -euo pipefail
 
@@ -26,7 +28,7 @@ for arg in "$@"; do
     --file-manager) file_manager=true ;;
     --picker) picker=true ;;
     -h | --help)
-        sed -n '2,15s/^# \{0,1\}//p' "$0"
+        sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"
         exit 0
         ;;
     *)
@@ -49,15 +51,24 @@ if [[ ! -x $stoic ]]; then
     exit 1
 fi
 
-if $file_manager; then
-    echo "== Default file manager"
-    command -v xdg-mime >/dev/null || {
-        echo "xdg-mime is needed (the xdg-utils package)." >&2
-        exit 1
-    }
+# What this script ends with: 1 once something was left for the user.
+status=0
+
+# Makes Stoic the default for folders, or says why not.
+folders_open_in_stoic() {
+    local before list=${XDG_CONFIG_HOME:-$HOME/.config}/mimeapps.list
     before=$(xdg-mime query default inode/directory 2>/dev/null || true)
     if [[ $before == "$desktop_file" ]]; then
         echo "Folders already open in Stoic."
+    elif [[ -L $list ]]; then
+        # On KDE xdg-mime puts a file in the link's place. Stoic's own
+        # Set as Default refuses where GLib would (src/apps.rs,
+        # write_refusal).
+        echo "$list is a link, which xdg-mime may replace with a file, so it is left as it is." >&2
+        echo "To open folders in Stoic, have these lines in the file it leads to:" >&2
+        echo "  [Default Applications]" >&2
+        echo "  inode/directory=$desktop_file" >&2
+        status=1
     else
         # xdg-mime can't make the folder its file goes in, and says it
         # worked anyway: check what it says afterwards.
@@ -69,6 +80,15 @@ if $file_manager; then
         fi
         echo "Folders now open in Stoic (before: ${before:-nothing set})."
     fi
+}
+
+if $file_manager; then
+    echo "== Default file manager"
+    command -v xdg-mime >/dev/null || {
+        echo "xdg-mime is needed (the xdg-utils package)." >&2
+        exit 1
+    }
+    folders_open_in_stoic
 
     # Show in Folder asks whoever owns org.freedesktop.FileManager1. A
     # user service file of that name wins over other file managers'
@@ -106,39 +126,49 @@ if $file_manager; then
             /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
         echo "Show in Folder now opens Stoic. A file manager that's running keeps it until it quits."
     fi
-    echo "To undo: xdg-mime default <your old file manager>.desktop inode/directory, and delete $target."
+    if ((status)); then
+        echo "To undo: delete $target."
+    else
+        echo "To undo: xdg-mime default <your old file manager>.desktop inode/directory, and delete $target."
+    fi
 fi
 
-$picker || exit 0
-echo "== Open and Save dialogs"
-manager=false
-if command -v systemctl >/dev/null && session=$(systemctl --user show-environment 2>/dev/null); then
-    manager=true
-    # The portal reads the file for the desktop it was started with; from
-    # ssh or a text console this shell's may be another (or none).
-    theirs=$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' <<<"$session")
-    if [[ ${XDG_CURRENT_DESKTOP:-} != "$theirs" ]]; then
-        echo "Warning: this shell's XDG_CURRENT_DESKTOP (${XDG_CURRENT_DESKTOP:-unset}) isn't xdg-desktop-portal's (${theirs:-unset})," >&2
-        echo "so the portal may read another file than the one below. Run this from a terminal in your" >&2
-        echo "desktop session, or check there with: stoic --open-save-dialogs=status" >&2
+# Turns Stoic's Open and Save dialogs on and offers the portal's restart.
+# Where nothing is left to do it ends the script, with status.
+open_save_dialogs() {
+    echo "== Open and Save dialogs"
+    manager=false
+    if command -v systemctl >/dev/null && session=$(systemctl --user show-environment 2>/dev/null); then
+        manager=true
+        # The portal reads the file for the desktop it was started with; from
+        # ssh or a text console this shell's may be another (or none).
+        theirs=$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' <<<"$session")
+        if [[ ${XDG_CURRENT_DESKTOP:-} != "$theirs" ]]; then
+            echo "Warning: this shell's XDG_CURRENT_DESKTOP (${XDG_CURRENT_DESKTOP:-unset}) isn't xdg-desktop-portal's (${theirs:-unset})," >&2
+            echo "so the portal may read another file than the one below. Run this from a terminal in your" >&2
+            echo "desktop session, or check there with: stoic --open-save-dialogs=status" >&2
+        fi
     fi
-fi
-# It prints what it changed, or why it can't (exit status 1).
-said=$("$stoic" --open-save-dialogs=on) || exit 1
-echo "$said"
-# Already on: nothing to restart. This depends on stoic's wording
-# (portal_config::command: "SWITCH is now on: …").
-grep -q '^Use Stoic for Open and Save Dialogs is now on' <<<"$said" || exit 0
-# Without a systemd user manager, logging out and in (as it said) is all.
-$manager || exit 0
-answer=
-read -r -p "Restart xdg-desktop-portal now? Open and Save dialogs apps have open will close and screen sharing ends. [y/N] " answer || true
-if [[ $answer == [yY]* ]]; then
-    # Only a running portal, as the Settings switch does: one that isn't
-    # starts with the change.
-    if systemctl --user try-restart xdg-desktop-portal.service; then
-        echo "== apps you start from now on use Stoic's Open and Save dialogs (restart any already open)"
-    else
-        echo "xdg-desktop-portal couldn't be restarted. Apps use Stoic's dialogs after you log out and back in." >&2
+    # It prints what it changed, or why it can't (exit status 1).
+    said=$("$stoic" --open-save-dialogs=on) || exit 1
+    echo "$said"
+    # Already on: nothing to restart. This depends on stoic's wording
+    # (portal_config::command: "SWITCH is now on: …").
+    grep -q '^Use Stoic for Open and Save Dialogs is now on' <<<"$said" || exit $status
+    # Without a systemd user manager, logging out and in (as it said) is all.
+    $manager || exit $status
+    answer=
+    read -r -p "Restart xdg-desktop-portal now? Open and Save dialogs apps have open will close and screen sharing ends. [y/N] " answer || true
+    if [[ $answer == [yY]* ]]; then
+        # Only a running portal, as the Settings switch does: one that isn't
+        # starts with the change.
+        if systemctl --user try-restart xdg-desktop-portal.service; then
+            echo "== apps you start from now on use Stoic's Open and Save dialogs (restart any already open)"
+        else
+            echo "xdg-desktop-portal couldn't be restarted. Apps use Stoic's dialogs after you log out and back in." >&2
+        fi
     fi
-fi
+}
+
+if $picker; then open_save_dialogs; fi
+exit $status
