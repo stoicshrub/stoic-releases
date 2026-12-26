@@ -37,9 +37,9 @@
 #       add the repository while it is unsigned, which pacman otherwise
 #       refuses: pacman then installs whatever that GitHub address serves,
 #       unchecked, as root
-#   install-arch.sh --unsigned 1.5.0
-#       install a release that has no signature, as those up to 1.5.0:
-#       its checksums, from the same place as the package, show damage,
+#   install-arch.sh --unsigned 1.6.0
+#       install a release even if it has no signature, which each of
+#       Stoic's should have: its checksums, from the same place as the package, show damage,
 #       not who made it. A wrong signature is refused even so
 set -euo pipefail
 
@@ -244,8 +244,8 @@ download_release() {
     elif $unsigned; then
         echo "== release $tag isn't signed: only checking its package for damage"
     else
-        echo "Release $tag has no signature (SHA256SUMS.sig): not installing it. Releases up" >&2
-        echo "to 1.5.0 have none. --repo installs the latest one from Stoic's signed repository;" >&2
+        echo "Release $tag has no signature (SHA256SUMS.sig), though it should: not installing it." >&2
+        echo "--repo installs the latest one from Stoic's signed repository;" >&2
         echo "--unsigned installs this one anyway, checked for damage but not for who made it." >&2
         exit 1
     fi

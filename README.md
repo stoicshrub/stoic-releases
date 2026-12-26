@@ -58,10 +58,6 @@ checks that the release's checksums are signed with Stoic's key, checks
 the package against them and installs it with pacman. Stoic isn't updated
 after that until you run the script again.
 
-Releases up to 1.5.0 have no such signature, so the script refuses them
-unless you add `--unsigned`. It then only checks that the package isn't
-damaged, not who made it. A wrong signature is always refused.
-
 ### When the key changes
 
 Stoic's signing key expires on 2028-12-25. It is renewed before then,
